@@ -11,13 +11,17 @@
 //
 //	{"id":"2","cmd":"pair"}  {"id":"3","cmd":"send","chat":"<jid>","text":"..."}
 //	{"id":"4","cmd":"markRead","chat":"<jid>","sender":"<jid>","ids":["..."]}  {"id":"5","cmd":"logout"}
+//	{"id":"6","cmd":"avatar","chat":"<jid>","known":"<photo id or empty>"}
+//	  -> {"state":"unchanged"} | {"state":"none"} | {"state":"photo","id":"...","data":"<base64 JPEG preview>"}
 //
 // Answers:   {"id":"1","ok":true,...} or {"id":"1","ok":false,"error":"CODE"}
 // Events:    {"event":"qr","code":"..."} {"event":"paired"} {"event":"pairFailed","reason":"..."}
 //
-//	{"event":"connected"} {"event":"disconnected"} {"event":"loggedOut"}
+//	{"event":"connected","phone":"48600100200","name":"..."} {"event":"disconnected"} {"event":"loggedOut"}
 //	{"event":"chat","chat":"<jid>","name":"...","unread":2,"messages":[...]}   (history: a conversation, newest first)
 //	{"event":"message","chat":"<jid>","messageId":"...","fromMe":false,"text":"...","kind":"text",...}   (arrives now)
+//	{"event":"names","names":[{"chat":"<jid>","name":"..."}]}   (contact names, once WhatsApp has told them)
+//	"chat" and "message" carry "phone" (digits) for a chat named by a hidden id (@lid) whose number is known.
 //
 // Closing stdin disconnects and ends the helper.
 package main
@@ -26,10 +30,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -41,6 +48,7 @@ import (
 	_ "github.com/ncruces/go-sqlite3/driver"
 	_ "github.com/ncruces/go-sqlite3/vfs/adiantum"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -63,6 +71,7 @@ type request struct {
 	IDs     []string `json:"ids,omitempty"`
 	Phone   string   `json:"phone,omitempty"`
 	DNS     []string `json:"dns,omitempty"`
+	Known   string   `json:"known,omitempty"`
 }
 
 type helper struct {
@@ -152,6 +161,8 @@ func (h *helper) handle(req request) {
 		h.markRead(req)
 	case "logout":
 		h.logout(req)
+	case "avatar":
+		h.avatar(req)
 	default:
 		h.fail(req.ID, "UNKNOWN_COMMAND")
 	}
@@ -351,6 +362,87 @@ func (h *helper) markRead(req request) {
 	h.reply(req.ID, nil)
 }
 
+// ---- Profile photos ----
+
+// maxAvatar: the preview WhatsApp serves is a few kilobytes; anything far larger is not what we asked for.
+const maxAvatar = 256 * 1024
+
+var errBadAvatar = errors.New("bad avatar")
+
+// avatarClient fetches only from WhatsApp's own servers over HTTPS, redirects included.
+var avatarClient = &http.Client{
+	Timeout: 20 * time.Second,
+	CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		if len(via) >= 3 || !isWhatsAppURL(r.URL) {
+			return errBadAvatar
+		}
+		return nil
+	},
+}
+
+func isWhatsAppURL(u *url.URL) bool {
+	host := strings.ToLower(u.Hostname())
+	return u.Scheme == "https" && (host == "whatsapp.net" || strings.HasSuffix(host, ".whatsapp.net"))
+}
+
+func (h *helper) avatar(req request) {
+	chat, ok := h.chatJID(req.ID, req.Chat)
+	if !ok {
+		return
+	}
+	if len(req.Known) > 128 {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 40*time.Second)
+	defer cancel()
+	info, err := h.client.GetProfilePictureInfo(ctx, chat, &whatsmeow.GetProfilePictureParams{Preview: true, ExistingID: req.Known})
+	switch {
+	case errors.Is(err, whatsmeow.ErrProfilePictureNotSet), errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized):
+		h.reply(req.ID, map[string]any{"state": "none"})
+		return
+	case err != nil:
+		h.fail(req.ID, sendError(err))
+		return
+	case info == nil:
+		h.reply(req.ID, map[string]any{"state": "unchanged"})
+		return
+	case info.URL == "":
+		h.reply(req.ID, map[string]any{"state": "none"})
+		return
+	}
+	data, err := downloadAvatar(ctx, info.URL)
+	if err != nil {
+		h.fail(req.ID, "NO_NETWORK")
+		return
+	}
+	h.reply(req.ID, map[string]any{"state": "photo", "id": info.ID, "data": base64.StdEncoding.EncodeToString(data)})
+}
+
+func downloadAvatar(ctx context.Context, raw string) ([]byte, error) {
+	u, err := url.Parse(raw)
+	if err != nil || !isWhatsAppURL(u) {
+		return nil, errBadAvatar
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := avatarClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errBadAvatar
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAvatar+1))
+	if err != nil || len(data) == 0 || len(data) > maxAvatar {
+		return nil, errBadAvatar
+	}
+	return data, nil
+}
+
 func (h *helper) chatJID(id, raw string) (types.JID, bool) {
 	if h.client == nil || !h.client.IsLoggedIn() {
 		h.fail(id, "NOT_LOGGED_IN")
@@ -369,7 +461,18 @@ func (h *helper) chatJID(id, raw string) (types.JID, bool) {
 func (h *helper) onEvent(evt any) {
 	switch e := evt.(type) {
 	case *events.Connected:
-		h.event("connected", nil)
+		h.event("connected", h.whoAmI())
+		go h.emitNames() // names learnt in earlier runs, for chats stored with no name
+	case *events.AppStateSyncComplete:
+		if e.Name == appstate.WAPatchCriticalUnblockLow { // the address book arrived
+			go h.emitNames()
+		}
+	case *events.Contact:
+		if !e.FromFullSync { // a full sync ends with AppStateSyncComplete, which sends all names at once
+			h.emitNamesOf(e.JID)
+		}
+	case *events.PushName:
+		h.emitNamesOf(e.JID)
 	case *events.Disconnected:
 		h.event("disconnected", nil)
 	case *events.LoggedOut:
@@ -378,6 +481,12 @@ func (h *helper) onEvent(evt any) {
 		h.emitMessage(e)
 	case *events.HistorySync:
 		h.onHistory(e)
+	}
+}
+
+func (h *helper) emitNamesOf(jid types.JID) {
+	if entries := h.namesOf(jid); len(entries) > 0 {
+		h.event("names", map[string]any{"names": entries})
 	}
 }
 
@@ -403,6 +512,15 @@ func (h *helper) onHistory(e *events.HistorySync) {
 		if name == "" {
 			name = h.chatName(chat)
 		}
+		phone := h.phoneOf(chat)
+		if pn, err := types.ParseJID(conv.GetPnJID()); err == nil && pn.Server == types.DefaultUserServer && chat.Server == types.HiddenUserServer {
+			if name == "" {
+				name = h.storedName(pn.ToNonAD())
+			}
+			if phone == "" && validPhone(pn.User) {
+				phone = pn.User
+			}
+		}
 		messages := []map[string]any{}
 		for _, hm := range conv.GetMessages() { // newest first
 			if len(messages) >= historyMessages {
@@ -419,6 +537,7 @@ func (h *helper) onHistory(e *events.HistorySync) {
 		h.event("chat", map[string]any{
 			"chat":     chat.String(),
 			"name":     name,
+			"phone":    phone,
 			"isGroup":  chat.Server == types.GroupServer,
 			"unread":   conv.GetUnreadCount(),
 			"pinned":   conv.GetPinned() > 0,
@@ -435,6 +554,7 @@ func (h *helper) emitMessage(e *events.Message) {
 		return
 	}
 	m["chatName"] = h.chatName(e.Info.Chat)
+	m["phone"] = h.phoneOf(e.Info.Chat)
 	m["isGroup"] = e.Info.IsGroup
 	h.event("message", m)
 }
@@ -500,17 +620,105 @@ func content(m *waE2E.Message) (string, string) {
 	}
 }
 
+// contactName: the name of a person as the owner's phone shows it. WhatsApp now names many chats by a hidden id
+// (LID, "...@lid") instead of the number, while the address book is kept by number, so both are looked up.
 func (h *helper) contactName(jid types.JID) string {
-	info, err := h.client.Store.Contacts.GetContact(h.ctx, jid.ToNonAD())
+	jid = jid.ToNonAD()
+	if n := h.storedName(jid); n != "" {
+		return n
+	}
+	if other := h.altJID(jid); !other.IsEmpty() {
+		return h.storedName(other)
+	}
+	return ""
+}
+
+func (h *helper) storedName(jid types.JID) string {
+	info, err := h.client.Store.Contacts.GetContact(h.ctx, jid)
 	if err != nil || !info.Found {
 		return ""
 	}
 	for _, n := range []string{info.FullName, info.FirstName, info.PushName, info.BusinessName} {
-		if n != "" {
+		if n = strings.TrimSpace(n); n != "" {
 			return n
 		}
 	}
 	return ""
+}
+
+// altJID: the number for a hidden id, or the hidden id for a number; empty when WhatsApp has not told it.
+func (h *helper) altJID(jid types.JID) types.JID {
+	var other types.JID
+	var err error
+	switch jid.Server {
+	case types.HiddenUserServer:
+		other, err = h.client.Store.LIDs.GetPNForLID(h.ctx, jid)
+	case types.DefaultUserServer:
+		other, err = h.client.Store.LIDs.GetLIDForPN(h.ctx, jid)
+	default:
+		return types.EmptyJID
+	}
+	if err != nil {
+		return types.EmptyJID
+	}
+	return other.ToNonAD()
+}
+
+// phoneOf: the number of a chat named by a hidden id, so AstraChat can show it when the person has no name.
+func (h *helper) phoneOf(chat types.JID) string {
+	if chat.Server != types.HiddenUserServer {
+		return ""
+	}
+	if pn := h.altJID(chat); pn.Server == types.DefaultUserServer && validPhone(pn.User) {
+		return pn.User
+	}
+	return ""
+}
+
+// emitNames sends the names of all contacts WhatsApp has told (address book and the names people set for
+// themselves), under the number and the hidden id. History comes before the address book, so chats stored by then
+// are named here. AstraChat renames only conversations it has; it creates none from this.
+func (h *helper) emitNames() {
+	if h.client == nil || !h.client.IsLoggedIn() {
+		return
+	}
+	contacts, err := h.client.Store.Contacts.GetAllContacts(h.ctx)
+	if err != nil {
+		return
+	}
+	batch := make([]map[string]string, 0, 200)
+	flush := func() {
+		if len(batch) > 0 {
+			h.event("names", map[string]any{"names": batch})
+			batch = make([]map[string]string, 0, 200)
+		}
+	}
+	for jid := range contacts {
+		if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer {
+			continue
+		}
+		for _, entry := range h.namesOf(jid) {
+			batch = append(batch, entry)
+			if len(batch) >= 200 {
+				flush()
+			}
+		}
+	}
+	flush()
+}
+
+// namesOf: the name of one person, under both ids WhatsApp may name their chat by.
+func (h *helper) namesOf(jid types.JID) []map[string]string {
+	jid = jid.ToNonAD()
+	name := h.contactName(jid)
+	if name == "" {
+		return nil
+	}
+	entries := []map[string]string{{"chat": jid.String(), "name": name}}
+	if other := h.altJID(jid); !other.IsEmpty() {
+		entries = append(entries, map[string]string{"chat": other.String(), "name": name})
+	}
+	return entries
 }
 
 func (h *helper) chatName(chat types.JID) string {
@@ -575,4 +783,13 @@ func validPhone(phone string) bool {
 		}
 	}
 	return true
+}
+
+// whoAmI: the linked account's number and name, so AstraChat can tell several WhatsApp accounts apart on its screen.
+// They go only to AstraChat over stdout, never to a log.
+func (h *helper) whoAmI() map[string]any {
+	if h.client == nil || h.client.Store == nil || h.client.Store.ID == nil {
+		return nil
+	}
+	return map[string]any{"phone": h.client.Store.ID.User, "name": h.client.Store.PushName}
 }
