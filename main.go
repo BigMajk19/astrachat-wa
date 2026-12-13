@@ -29,11 +29,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -59,6 +61,8 @@ type request struct {
 	Sender  string   `json:"sender,omitempty"`
 	Text    string   `json:"text,omitempty"`
 	IDs     []string `json:"ids,omitempty"`
+	Phone   string   `json:"phone,omitempty"`
+	DNS     []string `json:"dns,omitempty"`
 }
 
 type helper struct {
@@ -70,7 +74,18 @@ type helper struct {
 	names     sync.Map // group JID -> name, so a group is asked for once
 }
 
+// androidCerts: where Android keeps the system's trusted certificate authorities. Go does not look there when it is
+// built for Linux (as on the emulator), so TLS to WhatsApp would fail. Only the system's store: not the CAs a user
+// added, as Android's own apps do by default.
+const androidCerts = "/system/etc/security/cacerts"
+
 func main() {
+	if os.Getenv("SSL_CERT_DIR") == "" {
+		if info, err := os.Stat(androidCerts); err == nil && info.IsDir() {
+			_ = os.Setenv("SSL_CERT_DIR", androidCerts)
+		}
+	}
+
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	h := &helper{out: json.NewEncoder(os.Stdout), ctx: ctx}
@@ -158,6 +173,7 @@ func (h *helper) start(req request) {
 		h.fail(req.ID, "STORE_FAILED")
 		return
 	}
+	useDNS(req.DNS)
 
 	q := url.Values{}
 	q.Set("vfs", "adiantum")
@@ -202,6 +218,14 @@ func (h *helper) pair(req request) {
 		h.fail(req.ID, "ALREADY_PAIRED")
 		return
 	}
+	phone := req.Phone
+	if phone != "" && !validPhone(phone) {
+		h.fail(req.ID, "BAD_PHONE")
+		return
+	}
+	if h.client.IsConnected() {
+		h.client.Disconnect() // a new pairing (another code or a phone number) starts from a fresh connection
+	}
 	codes, err := h.client.GetQRChannel(h.ctx)
 	if err != nil {
 		h.fail(req.ID, "PAIR_FAILED")
@@ -213,10 +237,29 @@ func (h *helper) pair(req request) {
 	}
 	h.reply(req.ID, nil)
 
+	asked := false
 	for item := range codes {
 		switch item.Event {
 		case "code":
-			h.event("qr", map[string]any{"code": item.Code, "timeoutSeconds": int(item.Timeout / time.Second)})
+			if phone == "" {
+				h.event("qr", map[string]any{"code": item.Code, "timeoutSeconds": int(item.Timeout / time.Second)})
+				continue
+			}
+			// On the phone itself there is nothing to scan: WhatsApp shows a notification and the user types this
+			// code in Linked devices > Link with phone number instead. Asked once; the QR codes are not shown.
+			if asked {
+				continue
+			}
+			asked = true
+			ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+			linkCode, err := h.client.PairPhone(ctx, phone, true, whatsmeow.PairClientChrome, "Chrome (Android)")
+			cancel()
+			if err != nil {
+				h.event("pairFailed", map[string]any{"reason": "phone-code-failed"})
+				h.client.Disconnect()
+				return
+			}
+			h.event("phoneCode", map[string]any{"code": linkCode})
 		case "success":
 			h.event("paired", nil)
 			return
@@ -485,4 +528,51 @@ func (h *helper) chatName(chat types.JID) string {
 	}
 	h.names.Store(chat, info.Name)
 	return info.Name
+}
+
+// ---- Android ----
+
+// useDNS points name lookups at the servers AstraChat read from the phone's network. Android has no
+// /etc/resolv.conf, so without this Go asks 127.0.0.1:53, where nothing answers. Only IP addresses are taken;
+// on Windows the list is empty and the system resolver stays.
+func useDNS(servers []string) {
+	var addrs []string
+	for _, s := range servers {
+		if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil && !ip.IsUnspecified() && len(addrs) < 4 {
+			addrs = append(addrs, net.JoinHostPort(ip.String(), "53"))
+		}
+	}
+	if len(addrs) == 0 {
+		return
+	}
+	var next uint32
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			var last error
+			for range addrs {
+				addr := addrs[atomic.AddUint32(&next, 1)%uint32(len(addrs))]
+				conn, err := d.DialContext(ctx, network, addr)
+				if err == nil {
+					return conn, nil
+				}
+				last = err
+			}
+			return nil, last
+		},
+	}
+}
+
+// validPhone: the number with its country code, digits only (48123456789), as WhatsApp's link code needs it.
+func validPhone(phone string) bool {
+	if len(phone) < 8 || len(phone) > 15 || phone[0] == '0' {
+		return false
+	}
+	for _, c := range phone {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
