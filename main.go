@@ -13,6 +13,9 @@
 //	{"id":"4","cmd":"markRead","chat":"<jid>","sender":"<jid>","ids":["..."]}  {"id":"5","cmd":"logout"}
 //	{"id":"6","cmd":"avatar","chat":"<jid>","known":"<photo id or empty>"}
 //	  -> {"state":"unchanged"} | {"state":"none"} | {"state":"photo","id":"...","data":"<base64 JPEG preview>"}
+//	{"id":"7","cmd":"download","ref":"<media ref of a message>"}  -> {"data":"<base64>"}   (at most 25 MiB)
+//	{"id":"8","cmd":"sendMedia","chat":"<jid>","name":"a.jpg","mime":"image/jpeg","data":"<base64>","text":"caption"}
+//	  -> {"messageId":"..."}   (JPEG and PNG go as photos, anything else as a file)
 //
 // Answers:   {"id":"1","ok":true,...} or {"id":"1","ok":false,"error":"CODE"}
 // Events:    {"event":"qr","code":"..."} {"event":"paired"} {"event":"pairFailed","reason":"..."}
@@ -22,6 +25,8 @@
 //	{"event":"message","chat":"<jid>","messageId":"...","fromMe":false,"text":"...","kind":"text",...}   (arrives now)
 //	{"event":"names","names":[{"chat":"<jid>","name":"..."}]}   (contact names, once WhatsApp has told them)
 //	"chat" and "message" carry "phone" (digits) for a chat named by a hidden id (@lid) whose number is known.
+//	A message with a photo, film, voice message, file or sticker carries "media":{"name","mime","size","ref"}; the file
+//	itself is fetched only when AstraChat asks ("download" with the ref).
 //
 // Closing stdin disconnects and ends the helper.
 package main
@@ -34,6 +39,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net"
 	"net/http"
@@ -58,7 +66,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const maxLine = 1 << 20 // one request; a text message is far below this
+// maxMedia: the largest file AstraChat keeps (AttachmentRules.MaxFileBytes, 25 MiB).
+const maxMedia = 25 << 20
+
+// maxLine: one request; a file to send comes as base64 (a third larger), everything else is far below this.
+const maxLine = maxMedia/3*4 + 1<<20
 
 type request struct {
 	ID      string   `json:"id"`
@@ -72,6 +84,10 @@ type request struct {
 	Phone   string   `json:"phone,omitempty"`
 	DNS     []string `json:"dns,omitempty"`
 	Known   string   `json:"known,omitempty"`
+	Ref     string   `json:"ref,omitempty"`
+	Name    string   `json:"name,omitempty"`
+	Mime    string   `json:"mime,omitempty"`
+	Data    string   `json:"data,omitempty"`
 }
 
 type helper struct {
@@ -163,6 +179,10 @@ func (h *helper) handle(req request) {
 		h.logout(req)
 	case "avatar":
 		h.avatar(req)
+	case "download":
+		h.download(req)
+	case "sendMedia":
+		h.sendMedia(req)
 	default:
 		h.fail(req.ID, "UNKNOWN_COMMAND")
 	}
@@ -360,6 +380,237 @@ func (h *helper) markRead(req request) {
 		return
 	}
 	h.reply(req.ID, nil)
+}
+
+// ---- Photos and files ----
+
+// mediaOf describes the photo, film, voice message, file or sticker of a message; nil when it has none. Its "ref" is
+// what AstraChat keeps as the attachment's id and gives back to "download": only what fetching and decrypting needs
+// (where it lies, its key, hashes, size and type), never the caption or preview, so the same file has the same ref
+// whether it came in the history or live.
+func mediaOf(m *waE2E.Message) map[string]any {
+	m = unwrap(m)
+	if m == nil {
+		return nil
+	}
+	var short *waE2E.Message
+	var name, mime string
+	var size uint64
+	var path string
+	switch {
+	case m.GetImageMessage() != nil:
+		x := m.GetImageMessage()
+		mime, size, path = x.GetMimetype(), x.GetFileLength(), x.GetDirectPath()
+		name = "zdjecie" + extFor(mime, ".jpg")
+		short = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{DirectPath: x.DirectPath, MediaKey: x.MediaKey,
+			FileSHA256: x.FileSHA256, FileEncSHA256: x.FileEncSHA256, FileLength: x.FileLength, Mimetype: x.Mimetype}}
+	case m.GetVideoMessage() != nil:
+		x := m.GetVideoMessage()
+		mime, size, path = x.GetMimetype(), x.GetFileLength(), x.GetDirectPath()
+		name = "film" + extFor(mime, ".mp4")
+		short = &waE2E.Message{VideoMessage: &waE2E.VideoMessage{DirectPath: x.DirectPath, MediaKey: x.MediaKey,
+			FileSHA256: x.FileSHA256, FileEncSHA256: x.FileEncSHA256, FileLength: x.FileLength, Mimetype: x.Mimetype}}
+	case m.GetAudioMessage() != nil:
+		x := m.GetAudioMessage()
+		mime, size, path = x.GetMimetype(), x.GetFileLength(), x.GetDirectPath()
+		name = "nagranie" + extFor(mime, ".ogg")
+		short = &waE2E.Message{AudioMessage: &waE2E.AudioMessage{DirectPath: x.DirectPath, MediaKey: x.MediaKey,
+			FileSHA256: x.FileSHA256, FileEncSHA256: x.FileEncSHA256, FileLength: x.FileLength, Mimetype: x.Mimetype}}
+	case m.GetDocumentMessage() != nil:
+		x := m.GetDocumentMessage()
+		mime, size, path = x.GetMimetype(), x.GetFileLength(), x.GetDirectPath()
+		name = strings.TrimSpace(x.GetFileName())
+		if name == "" {
+			name = "plik" + extFor(mime, "")
+		}
+		short = &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{DirectPath: x.DirectPath, MediaKey: x.MediaKey,
+			FileSHA256: x.FileSHA256, FileEncSHA256: x.FileEncSHA256, FileLength: x.FileLength, Mimetype: x.Mimetype}}
+	case m.GetStickerMessage() != nil:
+		x := m.GetStickerMessage()
+		mime, size, path = x.GetMimetype(), x.GetFileLength(), x.GetDirectPath()
+		name = "naklejka" + extFor(mime, ".webp")
+		short = &waE2E.Message{StickerMessage: &waE2E.StickerMessage{DirectPath: x.DirectPath, MediaKey: x.MediaKey,
+			FileSHA256: x.FileSHA256, FileEncSHA256: x.FileEncSHA256, FileLength: x.FileLength, Mimetype: x.Mimetype}}
+	default:
+		return nil
+	}
+	if path == "" {
+		return nil // no longer on WhatsApp's servers (or not told): nothing to fetch
+	}
+	ref, err := proto.MarshalOptions{Deterministic: true}.Marshal(short)
+	if err != nil || len(ref) > maxRef {
+		return nil
+	}
+	return map[string]any{"name": name, "mime": mime, "size": size, "ref": base64.RawURLEncoding.EncodeToString(ref)}
+}
+
+// maxRef: a ref is a few hundred bytes; AstraChat refuses ids much longer.
+const maxRef = 1500
+
+// unwrap takes a message out of the envelopes WhatsApp puts some in (disappearing, view once, file with caption).
+func unwrap(m *waE2E.Message) *waE2E.Message {
+	for i := 0; i < 4 && m != nil; i++ {
+		switch {
+		case m.GetEphemeralMessage().GetMessage() != nil:
+			m = m.GetEphemeralMessage().GetMessage()
+		case m.GetViewOnceMessage().GetMessage() != nil:
+			m = m.GetViewOnceMessage().GetMessage()
+		case m.GetViewOnceMessageV2().GetMessage() != nil:
+			m = m.GetViewOnceMessageV2().GetMessage()
+		case m.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			m = m.GetDocumentWithCaptionMessage().GetMessage()
+		default:
+			return m
+		}
+	}
+	return m
+}
+
+// extFor: the file extension AstraChat knows a type by (it takes the type from the extension, never from the sender).
+func extFor(mime, fallback string) string {
+	mime = strings.ToLower(strings.TrimSpace(strings.Split(mime, ";")[0]))
+	switch mime {
+	case "image/jpeg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	case "video/mp4":
+		return ".mp4"
+	case "video/quicktime":
+		return ".mov"
+	case "audio/ogg":
+		return ".ogg"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/mp4", "audio/aac":
+		return ".m4a"
+	case "application/pdf":
+		return ".pdf"
+	default:
+		return fallback
+	}
+}
+
+func (h *helper) download(req request) {
+	if h.client == nil || !h.client.IsLoggedIn() {
+		h.fail(req.ID, "NOT_LOGGED_IN")
+		return
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(req.Ref)
+	if err != nil || len(raw) == 0 || len(raw) > maxRef {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	var m waE2E.Message
+	if err := proto.Unmarshal(raw, &m); err != nil {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	var file whatsmeow.DownloadableMessage
+	var size uint64
+	switch {
+	case m.ImageMessage != nil:
+		file, size = m.ImageMessage, m.ImageMessage.GetFileLength()
+	case m.VideoMessage != nil:
+		file, size = m.VideoMessage, m.VideoMessage.GetFileLength()
+	case m.AudioMessage != nil:
+		file, size = m.AudioMessage, m.AudioMessage.GetFileLength()
+	case m.DocumentMessage != nil:
+		file, size = m.DocumentMessage, m.DocumentMessage.GetFileLength()
+	case m.StickerMessage != nil:
+		file, size = m.StickerMessage, m.StickerMessage.GetFileLength()
+	default:
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	if size > maxMedia {
+		h.fail(req.ID, "TOO_LARGE")
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 4*time.Minute)
+	defer cancel()
+	data, err := h.client.Download(ctx, file)
+	switch {
+	case errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404), errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410):
+		h.fail(req.ID, "GONE") // WhatsApp keeps files only for a while; the phone that sent it may still have it
+		return
+	case err != nil:
+		h.fail(req.ID, sendError(err))
+		return
+	case len(data) == 0 || len(data) > maxMedia:
+		h.fail(req.ID, "TOO_LARGE")
+		return
+	}
+	h.reply(req.ID, map[string]any{"data": base64.StdEncoding.EncodeToString(data)})
+}
+
+func (h *helper) sendMedia(req request) {
+	chat, ok := h.chatJID(req.ID, req.Chat)
+	if !ok {
+		return
+	}
+	data, err := base64.StdEncoding.DecodeString(req.Data)
+	name := strings.TrimSpace(req.Name)
+	if err != nil || len(data) == 0 || len(data) > maxMedia || len(req.Text) > 65536 ||
+		name == "" || len(name) > 255 || !validMime(req.Mime) {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	mime := req.Mime
+	var caption *string
+	if strings.TrimSpace(req.Text) != "" {
+		caption = proto.String(req.Text)
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 4*time.Minute)
+	defer cancel()
+
+	var msg *waE2E.Message
+	if mime == "image/jpeg" || mime == "image/png" {
+		up, err := h.client.Upload(ctx, data, whatsmeow.MediaImage)
+		if err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		photo := &waE2E.ImageMessage{URL: proto.String(up.URL), DirectPath: proto.String(up.DirectPath), MediaKey: up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
+			Mimetype: proto.String(mime), Caption: caption}
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+			photo.Width, photo.Height = proto.Uint32(uint32(cfg.Width)), proto.Uint32(uint32(cfg.Height))
+		}
+		msg = &waE2E.Message{ImageMessage: photo}
+	} else {
+		up, err := h.client.Upload(ctx, data, whatsmeow.MediaDocument)
+		if err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		msg = &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{URL: proto.String(up.URL), DirectPath: proto.String(up.DirectPath),
+			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
+			Mimetype: proto.String(mime), FileName: proto.String(name), Title: proto.String(name), Caption: caption}}
+	}
+	resp, err := h.client.SendMessage(ctx, chat, msg)
+	if err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	h.reply(req.ID, map[string]any{"messageId": resp.ID, "time": resp.Timestamp.Unix()})
+}
+
+// validMime: a plain type/subtype as AstraChat names it, nothing that could carry more.
+func validMime(mime string) bool {
+	if len(mime) < 3 || len(mime) > 100 || strings.Count(mime, "/") != 1 {
+		return false
+	}
+	for _, c := range mime {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '/' || c == '.' || c == '-' || c == '+') {
+			return false
+		}
+	}
+	return true
 }
 
 // ---- Profile photos ----
@@ -573,7 +824,7 @@ func (h *helper) messageFields(e *events.Message) map[string]any {
 	if senderName == "" && !e.Info.IsFromMe {
 		senderName = h.contactName(e.Info.Sender)
 	}
-	return map[string]any{
+	fields := map[string]any{
 		"chat":       chat.String(),
 		"messageId":  e.Info.ID,
 		"sender":     e.Info.Sender.ToNonAD().String(),
@@ -583,18 +834,17 @@ func (h *helper) messageFields(e *events.Message) map[string]any {
 		"text":       text,
 		"kind":       kind,
 	}
+	if media := mediaOf(e.Message); media != nil {
+		fields["media"] = media
+	}
+	return fields
 }
 
 // content gives the text and kind of a message; kind "" for what is not shown (reactions, protocol messages).
 func content(m *waE2E.Message) (string, string) {
+	m = unwrap(m)
 	if m == nil {
 		return "", ""
-	}
-	if inner := m.GetEphemeralMessage().GetMessage(); inner != nil {
-		return content(inner)
-	}
-	if inner := m.GetViewOnceMessage().GetMessage(); inner != nil {
-		return content(inner)
 	}
 	switch {
 	case m.GetConversation() != "":
@@ -608,7 +858,7 @@ func content(m *waE2E.Message) (string, string) {
 	case m.GetAudioMessage() != nil:
 		return "", "audio"
 	case m.GetDocumentMessage() != nil:
-		return m.GetDocumentMessage().GetFileName(), "file"
+		return m.GetDocumentMessage().GetCaption(), "file" // the name comes with "media"
 	case m.GetStickerMessage() != nil:
 		return "", "sticker"
 	case m.GetContactMessage() != nil:
