@@ -217,6 +217,8 @@ func (h *helper) handle(req request) {
 		h.sendMedia(req)
 	case "react":
 		h.react(req)
+	case "revoke":
+		h.revoke(req)
 	case "rejectCall":
 		h.rejectCall(req)
 	default:
@@ -463,6 +465,30 @@ func (h *helper) react(req request) {
 	ctx, cancel := context.WithTimeout(h.ctx, 45*time.Second)
 	defer cancel()
 	if _, err := h.client.SendMessage(ctx, chat, h.client.BuildReaction(chat, sender, req.Message, *req.Emoji)); err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	h.reply(req.ID, nil)
+}
+
+// revoke deletes one of the owner's messages for everyone in the chat.
+func (h *helper) revoke(req request) {
+	chat, ok := h.chatJID(req.ID, req.Chat)
+	if !ok {
+		return
+	}
+	if req.Message == "" || len(req.Message) > 64 {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	sender, known := h.senderOf(chat, req.Message, true)
+	if !known {
+		h.fail(req.ID, "UNKNOWN_SENDER")
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 45*time.Second)
+	defer cancel()
+	if _, err := h.client.SendMessage(ctx, chat, h.client.BuildRevoke(chat, sender, req.Message)); err != nil {
 		h.fail(req.ID, sendError(err))
 		return
 	}
