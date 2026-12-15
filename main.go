@@ -16,6 +16,9 @@
 //	{"id":"7","cmd":"download","ref":"<media ref of a message>"}  -> {"data":"<base64>"}   (at most 25 MiB)
 //	{"id":"8","cmd":"sendMedia","chat":"<jid>","name":"a.jpg","mime":"image/jpeg","data":"<base64>","text":"caption"}
 //	  -> {"messageId":"..."}   (JPEG and PNG go as photos, anything else as a file)
+//	"send" and "sendMedia" may carry "replyTo":"<message id>","fromMe":true|false,"quote":"<its text>": WhatsApp's
+//	answer to that message (shown with the quote).
+//	{"id":"9","cmd":"react","chat":"<jid>","message":"<message id>","fromMe":false,"emoji":"👍"}   ("" takes it away)
 //
 // Answers:   {"id":"1","ok":true,...} or {"id":"1","ok":false,"error":"CODE"}
 // Events:    {"event":"qr","code":"..."} {"event":"paired"} {"event":"pairFailed","reason":"..."}
@@ -24,6 +27,9 @@
 //	{"event":"chat","chat":"<jid>","name":"...","unread":2,"messages":[...]}   (history: a conversation, newest first)
 //	{"event":"message","chat":"<jid>","messageId":"...","fromMe":false,"text":"...","kind":"text",...}   (arrives now)
 //	{"event":"names","names":[{"chat":"<jid>","name":"..."}]}   (contact names, once WhatsApp has told them)
+//	{"event":"reaction","chat":"<jid>","isGroup":false,"messageId":"...","actor":"<jid>","fromMe":false,"emoji":"👍"}
+//	  ("emoji":"" when taken away)
+//	A message answering another carries "replyTo":"<its message id>".
 //	"chat" and "message" carry "phone" (digits) for a chat named by a hidden id (@lid) whose number is known.
 //	A message with a photo, film, voice message, file or sticker carries "media":{"name","mime","size","ref"}; the file
 //	itself is fetched only when AstraChat asks ("download" with the ref).
@@ -88,6 +94,11 @@ type request struct {
 	Name    string   `json:"name,omitempty"`
 	Mime    string   `json:"mime,omitempty"`
 	Data    string   `json:"data,omitempty"`
+	ReplyTo string   `json:"replyTo,omitempty"`
+	Quote   string   `json:"quote,omitempty"`
+	FromMe  bool     `json:"fromMe,omitempty"`
+	Message string   `json:"message,omitempty"`
+	Emoji   *string  `json:"emoji,omitempty"`
 }
 
 type helper struct {
@@ -97,6 +108,9 @@ type helper struct {
 	container *sqlstore.Container
 	client    *whatsmeow.Client
 	names     sync.Map // group JID -> name, so a group is asked for once
+
+	sendersLock sync.Mutex
+	senders     map[string]string // message id -> who wrote it, for answers and reactions in groups
 }
 
 // androidCerts: where Android keeps the system's trusted certificate authorities. Go does not look there when it is
@@ -113,7 +127,7 @@ func main() {
 
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	h := &helper{out: json.NewEncoder(os.Stdout), ctx: ctx}
+	h := &helper{out: json.NewEncoder(os.Stdout), ctx: ctx, senders: map[string]string{}}
 	h.out.SetEscapeHTML(false)
 
 	in := bufio.NewScanner(os.Stdin)
@@ -183,6 +197,8 @@ func (h *helper) handle(req request) {
 		h.download(req)
 	case "sendMedia":
 		h.sendMedia(req)
+	case "react":
+		h.react(req)
 	default:
 		h.fail(req.ID, "UNKNOWN_COMMAND")
 	}
@@ -332,14 +348,105 @@ func (h *helper) send(req request) {
 		h.fail(req.ID, "BAD_REQUEST")
 		return
 	}
+	quoted, ok := h.replyContext(req, chat)
+	if !ok {
+		return
+	}
+	msg := &waE2E.Message{Conversation: proto.String(req.Text)}
+	if quoted != nil {
+		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(req.Text), ContextInfo: quoted}}
+	}
 	ctx, cancel := context.WithTimeout(h.ctx, 45*time.Second)
 	defer cancel()
-	resp, err := h.client.SendMessage(ctx, chat, &waE2E.Message{Conversation: proto.String(req.Text)})
+	resp, err := h.client.SendMessage(ctx, chat, msg)
 	if err != nil {
 		h.fail(req.ID, sendError(err))
 		return
 	}
 	h.reply(req.ID, map[string]any{"messageId": resp.ID, "time": resp.Timestamp.Unix()})
+}
+
+// replyContext: what makes a message WhatsApp's answer to req.ReplyTo; nil for a plain message (no answer, or a
+// group message whose writer is not known in this run: the text still goes, without the quote). ok false when the
+// request was bad (answered already).
+func (h *helper) replyContext(req request, chat types.JID) (*waE2E.ContextInfo, bool) {
+	if req.ReplyTo == "" {
+		return nil, true
+	}
+	if len(req.ReplyTo) > 64 || len(req.Quote) > 65536 {
+		h.fail(req.ID, "BAD_REQUEST")
+		return nil, false
+	}
+	sender, known := h.senderOf(chat, req.ReplyTo, req.FromMe)
+	if !known {
+		return nil, true
+	}
+	return &waE2E.ContextInfo{
+		StanzaID:      proto.String(req.ReplyTo),
+		Participant:   proto.String(sender.ToNonAD().String()),
+		QuotedMessage: &waE2E.Message{Conversation: proto.String(req.Quote)},
+	}, true
+}
+
+// rememberSender keeps who wrote a message, so an answer or a reaction to it in a group can name them.
+func (h *helper) rememberSender(id string, sender types.JID) {
+	if id == "" || sender.IsEmpty() {
+		return
+	}
+	h.sendersLock.Lock()
+	defer h.sendersLock.Unlock()
+	if len(h.senders) >= 20000 {
+		h.senders = map[string]string{}
+	}
+	h.senders[id] = sender.ToNonAD().String()
+}
+
+// senderOf: who wrote message id of chat. The owner by their own id (the hidden one in a chat named by one), the
+// other person in a one-to-one chat; in a group only a writer seen in this run (known false otherwise).
+func (h *helper) senderOf(chat types.JID, id string, fromMe bool) (types.JID, bool) {
+	h.sendersLock.Lock()
+	raw, found := h.senders[id]
+	h.sendersLock.Unlock()
+	if found {
+		if jid, err := types.ParseJID(raw); err == nil {
+			return jid, true
+		}
+	}
+	switch {
+	case fromMe && chat.Server == types.HiddenUserServer && !h.client.Store.GetLID().IsEmpty():
+		return h.client.Store.GetLID().ToNonAD(), true
+	case fromMe:
+		own := h.client.Store.GetJID()
+		return own.ToNonAD(), !own.IsEmpty()
+	case chat.Server != types.GroupServer:
+		return chat, true
+	default:
+		return types.EmptyJID, false
+	}
+}
+
+// react gives the owner's reaction to a message, or takes it away (emoji "").
+func (h *helper) react(req request) {
+	chat, ok := h.chatJID(req.ID, req.Chat)
+	if !ok {
+		return
+	}
+	if req.Emoji == nil || len(*req.Emoji) > 32 || req.Message == "" || len(req.Message) > 64 {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	sender, known := h.senderOf(chat, req.Message, req.FromMe)
+	if !known {
+		h.fail(req.ID, "UNKNOWN_SENDER")
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 45*time.Second)
+	defer cancel()
+	if _, err := h.client.SendMessage(ctx, chat, h.client.BuildReaction(chat, sender, req.Message, *req.Emoji)); err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	h.reply(req.ID, nil)
 }
 
 func sendError(err error) string {
@@ -560,6 +667,10 @@ func (h *helper) sendMedia(req request) {
 		h.fail(req.ID, "BAD_REQUEST")
 		return
 	}
+	quoted, ok := h.replyContext(req, chat)
+	if !ok {
+		return
+	}
 	mime := req.Mime
 	var caption *string
 	if strings.TrimSpace(req.Text) != "" {
@@ -577,7 +688,7 @@ func (h *helper) sendMedia(req request) {
 		}
 		photo := &waE2E.ImageMessage{URL: proto.String(up.URL), DirectPath: proto.String(up.DirectPath), MediaKey: up.MediaKey,
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
-			Mimetype: proto.String(mime), Caption: caption}
+			Mimetype: proto.String(mime), Caption: caption, ContextInfo: quoted}
 		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
 			photo.Width, photo.Height = proto.Uint32(uint32(cfg.Width)), proto.Uint32(uint32(cfg.Height))
 		}
@@ -590,7 +701,8 @@ func (h *helper) sendMedia(req request) {
 		}
 		msg = &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{URL: proto.String(up.URL), DirectPath: proto.String(up.DirectPath),
 			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
-			Mimetype: proto.String(mime), FileName: proto.String(name), Title: proto.String(name), Caption: caption}}
+			Mimetype: proto.String(mime), FileName: proto.String(name), Title: proto.String(name), Caption: caption,
+			ContextInfo: quoted}}
 	}
 	resp, err := h.client.SendMessage(ctx, chat, msg)
 	if err != nil {
@@ -800,6 +912,10 @@ func (h *helper) onHistory(e *events.HistorySync) {
 
 // emitMessage sends a message that arrives now (from someone, or written by the owner on another device).
 func (h *helper) emitMessage(e *events.Message) {
+	if r := unwrap(e.Message).GetReactionMessage(); r != nil {
+		h.emitReaction(e, r)
+		return
+	}
 	m := h.messageFields(e)
 	if m == nil {
 		return
@@ -808,6 +924,46 @@ func (h *helper) emitMessage(e *events.Message) {
 	m["phone"] = h.phoneOf(e.Info.Chat)
 	m["isGroup"] = e.Info.IsGroup
 	h.event("message", m)
+}
+
+// emitReaction: someone (or the owner on another device) gave a reaction to a message, or took it away.
+func (h *helper) emitReaction(e *events.Message, r *waE2E.ReactionMessage) {
+	chat := e.Info.Chat
+	id := r.GetKey().GetID()
+	if !isInboxChat(chat) || id == "" || len(r.GetText()) > 32 {
+		return
+	}
+	h.event("reaction", map[string]any{
+		"chat":      chat.String(),
+		"isGroup":   e.Info.IsGroup,
+		"messageId": id,
+		"actor":     e.Info.Sender.ToNonAD().String(),
+		"fromMe":    e.Info.IsFromMe,
+		"emoji":     r.GetText(),
+	})
+}
+
+// contextOf: the answer details of a message (which message it answers), nil when it has none.
+func contextOf(m *waE2E.Message) *waE2E.ContextInfo {
+	m = unwrap(m)
+	switch {
+	case m == nil:
+		return nil
+	case m.GetExtendedTextMessage() != nil:
+		return m.GetExtendedTextMessage().GetContextInfo()
+	case m.GetImageMessage() != nil:
+		return m.GetImageMessage().GetContextInfo()
+	case m.GetVideoMessage() != nil:
+		return m.GetVideoMessage().GetContextInfo()
+	case m.GetAudioMessage() != nil:
+		return m.GetAudioMessage().GetContextInfo()
+	case m.GetDocumentMessage() != nil:
+		return m.GetDocumentMessage().GetContextInfo()
+	case m.GetStickerMessage() != nil:
+		return m.GetStickerMessage().GetContextInfo()
+	default:
+		return nil
+	}
 }
 
 // messageFields describes a message for AstraChat; nil for what is not shown (reactions, protocol messages, edits).
@@ -837,6 +993,10 @@ func (h *helper) messageFields(e *events.Message) map[string]any {
 	if media := mediaOf(e.Message); media != nil {
 		fields["media"] = media
 	}
+	if replyTo := contextOf(e.Message).GetStanzaID(); replyTo != "" && len(replyTo) <= 64 {
+		fields["replyTo"] = replyTo
+	}
+	h.rememberSender(e.Info.ID, e.Info.Sender)
 	return fields
 }
 
