@@ -19,6 +19,7 @@
 //	"send" and "sendMedia" may carry "replyTo":"<message id>","fromMe":true|false,"quote":"<its text>": WhatsApp's
 //	answer to that message (shown with the quote).
 //	{"id":"9","cmd":"react","chat":"<jid>","message":"<message id>","fromMe":false,"emoji":"👍"}   ("" takes it away)
+//	{"id":"10","cmd":"rejectCall","message":"<call id>"}   (declines a call that rings now)
 //
 // Answers:   {"id":"1","ok":true,...} or {"id":"1","ok":false,"error":"CODE"}
 // Events:    {"event":"qr","code":"..."} {"event":"paired"} {"event":"pairFailed","reason":"..."}
@@ -29,6 +30,8 @@
 //	{"event":"names","names":[{"chat":"<jid>","name":"..."}]}   (contact names, once WhatsApp has told them)
 //	{"event":"reaction","chat":"<jid>","isGroup":false,"messageId":"...","actor":"<jid>","fromMe":false,"emoji":"👍"}
 //	  ("emoji":"" when taken away)
+//	{"event":"call","callId":"...","chat":"<jid>","alt":"<jid or empty>","name":"...","video":false,"state":"ringing"}
+//	  (someone calls the owner; "ended" or "missed" follows with the same callId; 1:1 calls only)
 //	A message answering another carries "replyTo":"<its message id>".
 //	"chat" and "message" carry "phone" (digits) for a chat named by a hidden id (@lid) whose number is known.
 //	A message with a photo, film, voice message, file or sticker carries "media":{"name","mime","size","ref"}; the file
@@ -111,7 +114,22 @@ type helper struct {
 
 	sendersLock sync.Mutex
 	senders     map[string]string // message id -> who wrote it, for answers and reactions in groups
+
+	callsLock sync.Mutex
+	calls     map[string]ringingCall // call id -> a call that rings now
 }
+
+// ringingCall: a call that rings now, kept to decline it and to tell "missed" from "ended".
+type ringingCall struct {
+	from     types.JID // the caller's device, which a decline goes to
+	chat     string
+	alt      string
+	video    bool
+	accepted bool
+}
+
+// maxRingingCalls: calls remembered at once; more than this is no real use, only a flood.
+const maxRingingCalls = 16
 
 // androidCerts: where Android keeps the system's trusted certificate authorities. Go does not look there when it is
 // built for Linux (as on the emulator), so TLS to WhatsApp would fail. Only the system's store: not the CAs a user
@@ -127,7 +145,7 @@ func main() {
 
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	h := &helper{out: json.NewEncoder(os.Stdout), ctx: ctx, senders: map[string]string{}}
+	h := &helper{out: json.NewEncoder(os.Stdout), ctx: ctx, senders: map[string]string{}, calls: map[string]ringingCall{}}
 	h.out.SetEscapeHTML(false)
 
 	in := bufio.NewScanner(os.Stdin)
@@ -199,6 +217,8 @@ func (h *helper) handle(req request) {
 		h.sendMedia(req)
 	case "react":
 		h.react(req)
+	case "rejectCall":
+		h.rejectCall(req)
 	default:
 		h.fail(req.ID, "UNKNOWN_COMMAND")
 	}
@@ -844,7 +864,119 @@ func (h *helper) onEvent(evt any) {
 		h.emitMessage(e)
 	case *events.HistorySync:
 		h.onHistory(e)
+	case *events.CallOffer:
+		h.onCallOffer(e)
+	case *events.CallAccept:
+		h.onCallAnswered(e.CallID)
+	case *events.CallTerminate:
+		h.onCallOver(e.CallID)
+	case *events.CallReject:
+		h.onCallOver(e.CallID)
 	}
+}
+
+// ---- Calls ----
+//
+// AstraChat cannot carry a call's sound: it only shows who calls and leads to WhatsApp's own app, or declines.
+
+func (h *helper) onCallOffer(e *events.CallOffer) {
+	if e.CallID == "" || len(e.CallID) > 64 || !e.GroupJID.IsEmpty() {
+		return // group calls are not shown
+	}
+	creator := e.CallCreator.ToNonAD()
+	if creator.User == "" || !isInboxChat(creator) {
+		return
+	}
+	alt := ""
+	if a := e.CallCreatorAlt.ToNonAD(); a.User != "" && isInboxChat(a) {
+		alt = a.String()
+	}
+	video := false
+	if e.Data != nil {
+		_, video = e.Data.GetOptionalChildByTag("video")
+	}
+	call := ringingCall{from: e.From, chat: creator.String(), alt: alt, video: video}
+	h.callsLock.Lock()
+	if _, known := h.calls[e.CallID]; known {
+		h.callsLock.Unlock()
+		return
+	}
+	if len(h.calls) >= maxRingingCalls {
+		clear(h.calls)
+	}
+	h.calls[e.CallID] = call
+	h.callsLock.Unlock()
+	name := h.chatName(creator)
+	if name == "" && alt != "" {
+		if a, err := types.ParseJID(alt); err == nil {
+			name = h.chatName(a)
+		}
+	}
+	h.emitCall(e.CallID, call, name, "ringing")
+}
+
+// onCallAnswered: the owner answered on another device; the call is not missed when it ends.
+func (h *helper) onCallAnswered(id string) {
+	h.callsLock.Lock()
+	defer h.callsLock.Unlock()
+	if call, ok := h.calls[id]; ok {
+		call.accepted = true
+		h.calls[id] = call
+	}
+}
+
+// onCallOver: the call ended. Not answered anywhere: missed (also when the owner declined it; the notification only
+// needs to go then).
+func (h *helper) onCallOver(id string) {
+	h.callsLock.Lock()
+	call, ok := h.calls[id]
+	delete(h.calls, id)
+	h.callsLock.Unlock()
+	if !ok {
+		return
+	}
+	state := "missed"
+	if call.accepted {
+		state = "ended"
+	}
+	h.emitCall(id, call, "", state)
+}
+
+func (h *helper) emitCall(id string, call ringingCall, name, state string) {
+	h.event("call", map[string]any{
+		"callId": id,
+		"chat":   call.chat,
+		"alt":    call.alt,
+		"name":   name,
+		"video":  call.video,
+		"state":  state,
+	})
+}
+
+func (h *helper) rejectCall(req request) {
+	if h.client == nil || !h.client.IsLoggedIn() {
+		h.fail(req.ID, "NOT_LOGGED_IN")
+		return
+	}
+	h.callsLock.Lock()
+	call, ok := h.calls[req.Message]
+	if ok {
+		call.accepted = true // declined here: "ended", not "missed"
+		h.calls[req.Message] = call
+	}
+	h.callsLock.Unlock()
+	if !ok {
+		h.fail(req.ID, "UNKNOWN_CALL") // only a call that rings now, and only one WhatsApp told about
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 20*time.Second)
+	defer cancel()
+	if err := h.client.RejectCall(ctx, call.from, req.Message); err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	h.reply(req.ID, nil)
+	h.onCallOver(req.Message) // WhatsApp does not echo the owner's own decline
 }
 
 func (h *helper) emitNamesOf(jid types.JID) {
