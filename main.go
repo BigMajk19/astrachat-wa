@@ -758,6 +758,10 @@ func (h *helper) sendMedia(req request) {
 		return
 	}
 	mime := req.Mime
+	if mime == "video/quicktime" && movAsMP4(data) {
+		// An iPhone film: WhatsApp plays only MP4 in the chat, and it already is one inside (see movAsMP4).
+		mime, name = "video/mp4", mp4Name(name)
+	}
 	var caption *string
 	if strings.TrimSpace(req.Text) != "" {
 		caption = proto.String(req.Text)

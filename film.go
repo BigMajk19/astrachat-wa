@@ -193,8 +193,8 @@ func fitIn(width, height, side int) (int, int) {
 	return max(1, width*side/height), side
 }
 
-// filmOf: an MP4 film's facts for a video message; ok is false for anything else (a QuickTime film plays in WhatsApp
-// only once its app has converted it, so it still goes as a file).
+// filmOf: an MP4 film's facts for a video message; ok is false for anything else (a QuickTime film comes here already
+// turned into an MP4 by movAsMP4 when it can be; one that cannot still goes as a file).
 func filmOf(mime string, data []byte) filmInfo {
 	if mime != "video/mp4" {
 		return filmInfo{}
