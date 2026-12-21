@@ -15,11 +15,13 @@
 //	  -> {"state":"unchanged"} | {"state":"none"} | {"state":"photo","id":"...","data":"<base64 JPEG preview>"}
 //	{"id":"7","cmd":"download","ref":"<media ref of a message>"}  -> {"data":"<base64>"}   (at most 25 MiB)
 //	{"id":"8","cmd":"sendMedia","chat":"<jid>","name":"a.jpg","mime":"image/jpeg","data":"<base64>","text":"caption"}
-//	  -> {"messageId":"..."}   (JPEG and PNG go as photos, anything else as a file)
+//	  -> {"messageId":"..."}   (JPEG and PNG go as photos, an MP4 film as a video, optionally with "poster":"<base64
+//	  JPEG of its first picture>", anything else as a file)
 //	"send" and "sendMedia" may carry "replyTo":"<message id>","fromMe":true|false,"quote":"<its text>": WhatsApp's
 //	answer to that message (shown with the quote).
 //	{"id":"9","cmd":"react","chat":"<jid>","message":"<message id>","fromMe":false,"emoji":"👍"}   ("" takes it away)
 //	{"id":"10","cmd":"rejectCall","message":"<call id>"}   (declines a call that rings now)
+//	{"id":"11","cmd":"dns","dns":["..."],"reconnect":true}   (Android: the phone's network changed, see dns.go)
 //
 // Answers:   {"id":"1","ok":true,...} or {"id":"1","ok":false,"error":"CODE"}
 // Events:    {"event":"qr","code":"..."} {"event":"paired"} {"event":"pairFailed","reason":"..."}
@@ -29,6 +31,8 @@
 //	{"event":"message","chat":"<jid>","messageId":"...","fromMe":false,"text":"...","kind":"text",...}   (arrives now)
 //	{"event":"names","names":[{"chat":"<jid>","name":"..."}]}   (contact names, once WhatsApp has told them)
 //	{"event":"reaction","chat":"<jid>","isGroup":false,"messageId":"...","actor":"<jid>","fromMe":false,"emoji":"👍"}
+//	{"event":"receipt","chat":"<jid>","isGroup":false,"ids":["..."],"state":"delivered"}   ("read" too; the owner's messages)
+//	(the owner's history messages carry "state":"delivered"/"read" when they got that far)
 //	  ("emoji":"" when taken away)
 //	{"event":"call","callId":"...","chat":"<jid>","alt":"<jid or empty>","name":"...","video":false,"state":"ringing"}
 //	  (someone calls the owner; "ended" or "missed" follows with the same callId; 1:1 calls only)
@@ -52,14 +56,12 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -67,6 +69,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -102,7 +105,25 @@ type request struct {
 	FromMe  bool     `json:"fromMe,omitempty"`
 	Message string   `json:"message,omitempty"`
 	Emoji   *string  `json:"emoji,omitempty"`
+	// "dns": the phone moved to another network, so the connection is made again over it
+	Reconnect bool `json:"reconnect,omitempty"`
+	// "sendMedia": a recorded voice message (Ogg/Opus) and its length
+	Voice   bool `json:"voice,omitempty"`
+	Seconds int  `json:"seconds,omitempty"`
+	// Waveform comes base64 in the JSON, which Go decodes into the bytes.
+	Waveform []byte `json:"waveform,omitempty"`
+	// "sendMedia": a GIF (an MP4 without sound) and its size, played on a loop
+	Gif    bool `json:"gif,omitempty"`
+	Width  int  `json:"width,omitempty"`
+	Height int  `json:"height,omitempty"`
+	// "sendMedia": a film's first picture (base64 JPEG) that AstraChat made; WhatsApp shows the film's tile with it
+	Poster string `json:"poster,omitempty"`
+	// "presence": the owner is in AstraChat now (WhatsApp shows the owner online and tells others' presence)
+	Active bool `json:"active,omitempty"`
 }
+
+// maxWatched: the most people one "watch" asks WhatsApp about (the first ones of the owner's list).
+const maxWatched = 50
 
 type helper struct {
 	out       *json.Encoder
@@ -221,6 +242,12 @@ func (h *helper) handle(req request) {
 		h.revoke(req)
 	case "rejectCall":
 		h.rejectCall(req)
+	case "presence":
+		h.presence(req)
+	case "watch":
+		h.watch(req)
+	case "dns":
+		h.network(req)
 	default:
 		h.fail(req.ID, "UNKNOWN_COMMAND")
 	}
@@ -270,12 +297,25 @@ func (h *helper) start(req request) {
 
 	paired := device.ID != nil
 	if paired {
+		// Started without network (the phone woke in a place with none): tried again until it comes. Not while
+		// linking: "pair" must hear that there is no network.
+		h.client.InitialAutoReconnect = true
 		if err := h.client.Connect(); err != nil {
 			h.reply(req.ID, map[string]any{"paired": true, "connected": false})
 			return
 		}
 	}
 	h.reply(req.ID, map[string]any{"paired": paired, "connected": paired})
+}
+
+// network: the phone's network changed (Android). The new DNS servers are used from now on; after a move to another
+// network the connection still open over the old one is closed, so it comes back at once over the new one.
+func (h *helper) network(req request) {
+	useDNS(req.DNS)
+	h.reply(req.ID, nil)
+	if req.Reconnect && h.client != nil && h.client.Store.ID != nil && h.client.IsConnected() {
+		h.client.ResetConnection()
+	}
 }
 
 func (h *helper) pair(req request) {
@@ -726,7 +766,60 @@ func (h *helper) sendMedia(req request) {
 	defer cancel()
 
 	var msg *waE2E.Message
-	if mime == "image/jpeg" || mime == "image/png" {
+	if req.Voice && mime == "audio/ogg" && req.Seconds > 0 && req.Seconds <= 3600 {
+		// A voice message ("ptt"): WhatsApp plays it with its own player, only as Ogg/Opus.
+		up, err := h.client.Upload(ctx, data, whatsmeow.MediaAudio)
+		if err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		msg = &waE2E.Message{AudioMessage: &waE2E.AudioMessage{URL: proto.String(up.URL), DirectPath: proto.String(up.DirectPath),
+			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
+			Mimetype: proto.String("audio/ogg; codecs=opus"), Seconds: proto.Uint32(uint32(req.Seconds)), PTT: proto.Bool(true),
+			ContextInfo: quoted}}
+		// The bars WhatsApp draws for the message (64, each 0-100); its iPhone app shows it as a voice message only with them.
+		if n := len(req.Waveform); n > 0 && n <= 64 {
+			wave := make([]byte, n)
+			for i, b := range req.Waveform {
+				wave[i] = min(b, 100)
+			}
+			msg.AudioMessage.Waveform = wave
+		}
+	} else if req.Gif && mime == "video/mp4" {
+		// A GIF: WhatsApp keeps GIFs as MP4 videos marked to play on a loop, without sound.
+		up, err := h.client.Upload(ctx, data, whatsmeow.MediaVideo)
+		if err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		video := &waE2E.VideoMessage{URL: proto.String(up.URL), DirectPath: proto.String(up.DirectPath), MediaKey: up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
+			Mimetype: proto.String("video/mp4"), GifPlayback: proto.Bool(true), Caption: caption, ContextInfo: quoted}
+		if req.Seconds > 0 && req.Seconds <= 600 {
+			video.Seconds = proto.Uint32(uint32(req.Seconds))
+		}
+		if req.Width > 0 && req.Height > 0 && req.Width <= 10000 && req.Height <= 10000 {
+			video.Width, video.Height = proto.Uint32(uint32(req.Width)), proto.Uint32(uint32(req.Height))
+		}
+		msg = &waE2E.Message{VideoMessage: video}
+	} else if film := filmOf(mime, data); film.ok {
+		// A film plays in WhatsApp only as a video message; sent as a document it is a file to download. Its tile shows
+		// the small first picture carried inside the message.
+		up, err := h.client.Upload(ctx, data, whatsmeow.MediaVideo)
+		if err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		video := &waE2E.VideoMessage{URL: proto.String(up.URL), DirectPath: proto.String(up.DirectPath), MediaKey: up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
+			Mimetype: proto.String(mime), Seconds: proto.Uint32(uint32(film.seconds)),
+			Width: proto.Uint32(uint32(film.width)), Height: proto.Uint32(uint32(film.height)),
+			StreamingSidecar: up.StreamingSidecar, Caption: caption, ContextInfo: quoted}
+		if poster, _, _ := posterJPEG(req.Poster); poster != nil {
+			video.JPEGThumbnail = inlinePoster(poster)
+		}
+		msg = &waE2E.Message{VideoMessage: video}
+	} else if mime == "image/jpeg" || mime == "image/png" {
 		up, err := h.client.Upload(ctx, data, whatsmeow.MediaImage)
 		if err != nil {
 			h.fail(req.ID, sendError(err))
@@ -890,6 +983,8 @@ func (h *helper) onEvent(evt any) {
 		h.emitMessage(e)
 	case *events.HistorySync:
 		h.onHistory(e)
+	case *events.Receipt:
+		h.onReceipt(e)
 	case *events.CallOffer:
 		h.onCallOffer(e)
 	case *events.CallAccept:
@@ -898,7 +993,62 @@ func (h *helper) onEvent(evt any) {
 		h.onCallOver(e.CallID)
 	case *events.CallReject:
 		h.onCallOver(e.CallID)
+	case *events.Presence:
+		h.onPresence(e)
 	}
+}
+
+// ---- Presence (the green dot) ----
+//
+// WhatsApp tells whether someone is online only to a device that is online itself and asked about that person. So
+// the owner shows online only while in AstraChat ("presence" with active), and the dots go when that ends.
+
+func (h *helper) presence(req request) {
+	if h.client == nil || !h.client.IsLoggedIn() {
+		h.fail(req.ID, "NOT_LOGGED_IN")
+		return
+	}
+	state := types.PresenceUnavailable
+	if req.Active {
+		state = types.PresenceAvailable
+	}
+	if err := h.client.SendPresence(h.ctx, state); err != nil {
+		h.fail(req.ID, "PRESENCE_FAILED")
+		return
+	}
+	h.reply(req.ID, nil)
+}
+
+// watch: asks WhatsApp to tell about these one-to-one chats' people (asked again after each new connection).
+func (h *helper) watch(req request) {
+	if h.client == nil || !h.client.IsLoggedIn() {
+		h.fail(req.ID, "NOT_LOGGED_IN")
+		return
+	}
+	if len(req.IDs) > maxWatched {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	for _, chat := range req.IDs {
+		jid, err := types.ParseJID(chat)
+		if err != nil || jid.User == "" || !isInboxChat(jid) || jid.Server == types.GroupServer {
+			continue
+		}
+		_ = h.client.SubscribePresence(h.ctx, jid) // one refused (privacy) does not stop the others
+	}
+	h.reply(req.ID, nil)
+}
+
+func (h *helper) onPresence(e *events.Presence) {
+	from := e.From.ToNonAD()
+	if from.User == "" || !isInboxChat(from) || from.Server == types.GroupServer {
+		return
+	}
+	alt := ""
+	if a := h.altJID(from); a.User != "" && isInboxChat(a) {
+		alt = a.String()
+	}
+	h.event("presence", map[string]any{"chat": from.String(), "alt": alt, "online": !e.Unavailable})
 }
 
 // ---- Calls ----
@@ -1052,6 +1202,11 @@ func (h *helper) onHistory(e *events.HistorySync) {
 				continue
 			}
 			if m := h.messageFields(parsed); m != nil {
+				if parsed.Info.IsFromMe {
+					if state := historyState(hm.GetMessage().GetStatus()); state != "" {
+						m["state"] = state
+					}
+				}
 				messages = append(messages, m)
 			}
 		}
@@ -1066,6 +1221,42 @@ func (h *helper) onHistory(e *events.HistorySync) {
 			"messages": messages,
 		})
 	}
+}
+
+// historyState: how far one of the owner's messages from the history got ("" when only sent).
+func historyState(status waWeb.WebMessageInfo_Status) string {
+	switch status {
+	case waWeb.WebMessageInfo_DELIVERY_ACK:
+		return "delivered"
+	case waWeb.WebMessageInfo_READ, waWeb.WebMessageInfo_PLAYED:
+		return "read"
+	default:
+		return ""
+	}
+}
+
+// onReceipt: the other side got (or read, or played) some of the owner's messages. Receipts of the owner's own
+// devices (read-self, sender) and of messages from others are not passed on.
+func (h *helper) onReceipt(e *events.Receipt) {
+	state := ""
+	switch e.Type {
+	case types.ReceiptTypeDelivered:
+		state = "delivered"
+	case types.ReceiptTypeRead, types.ReceiptTypePlayed:
+		state = "read"
+	default:
+		return
+	}
+	if e.IsFromMe || !isInboxChat(e.Chat) || len(e.MessageIDs) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(e.MessageIDs))
+	for _, id := range e.MessageIDs {
+		if id != "" && len(id) <= 64 && len(ids) < 200 {
+			ids = append(ids, id)
+		}
+	}
+	h.event("receipt", map[string]any{"chat": e.Chat.String(), "isGroup": e.IsGroup, "ids": ids, "state": state})
 }
 
 // emitMessage sends a message that arrives now (from someone, or written by the owner on another device).
@@ -1304,40 +1495,6 @@ func (h *helper) chatName(chat types.JID) string {
 	}
 	h.names.Store(chat, info.Name)
 	return info.Name
-}
-
-// ---- Android ----
-
-// useDNS points name lookups at the servers AstraChat read from the phone's network. Android has no
-// /etc/resolv.conf, so without this Go asks 127.0.0.1:53, where nothing answers. Only IP addresses are taken;
-// on Windows the list is empty and the system resolver stays.
-func useDNS(servers []string) {
-	var addrs []string
-	for _, s := range servers {
-		if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil && !ip.IsUnspecified() && len(addrs) < 4 {
-			addrs = append(addrs, net.JoinHostPort(ip.String(), "53"))
-		}
-	}
-	if len(addrs) == 0 {
-		return
-	}
-	var next uint32
-	net.DefaultResolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			var d net.Dialer
-			var last error
-			for range addrs {
-				addr := addrs[atomic.AddUint32(&next, 1)%uint32(len(addrs))]
-				conn, err := d.DialContext(ctx, network, addr)
-				if err == nil {
-					return conn, nil
-				}
-				last = err
-			}
-			return nil, last
-		},
-	}
 }
 
 // validPhone: the number with its country code, digits only (48123456789), as WhatsApp's link code needs it.
