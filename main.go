@@ -78,7 +78,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// maxMedia: the largest file AstraChat keeps (AttachmentRules.MaxFileBytes, 25 MiB).
+// maxMedia: the largest file AstraChat sends (AttachmentRules.MaxFileBytes, 25 MiB); received ones go up to maxDownload.
 const maxMedia = 25 << 20
 
 // maxLine: one request; a file to send comes as base64 (a third larger), everything else is far below this.
@@ -97,6 +97,7 @@ type request struct {
 	DNS     []string `json:"dns,omitempty"`
 	Known   string   `json:"known,omitempty"`
 	Ref     string   `json:"ref,omitempty"`
+	Offset  int64    `json:"offset,omitempty"` // "download": the part of a large file from here
 	Name    string   `json:"name,omitempty"`
 	Mime    string   `json:"mime,omitempty"`
 	Data    string   `json:"data,omitempty"`
@@ -720,11 +721,15 @@ func (h *helper) download(req request) {
 		h.fail(req.ID, "BAD_REQUEST")
 		return
 	}
-	if size > maxMedia {
+	if size > maxDownload {
 		h.fail(req.ID, "TOO_LARGE")
 		return
 	}
-	ctx, cancel := context.WithTimeout(h.ctx, 4*time.Minute)
+	if data := received.kept(req.Ref); data != nil {
+		h.replyPart(req, data)
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 8*time.Minute)
 	defer cancel()
 	data, err := h.client.Download(ctx, file)
 	switch {
@@ -734,11 +739,21 @@ func (h *helper) download(req request) {
 	case err != nil:
 		h.fail(req.ID, sendError(err))
 		return
-	case len(data) == 0 || len(data) > maxMedia:
+	case len(data) == 0 || len(data) > maxDownload:
 		h.fail(req.ID, "TOO_LARGE")
 		return
 	}
-	h.reply(req.ID, map[string]any{"data": base64.StdEncoding.EncodeToString(data)})
+	h.replyPart(req, data)
+}
+
+// replyPart answers a "download" with the part of data from the offset asked for (see parts.go).
+func (h *helper) replyPart(req request, data []byte) {
+	answer, ok := received.answer(req.Ref, data, req.Offset)
+	if !ok {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	h.reply(req.ID, answer)
 }
 
 func (h *helper) sendMedia(req request) {
