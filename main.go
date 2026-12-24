@@ -78,11 +78,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// maxMedia: the largest file AstraChat sends (AttachmentRules.MaxFileBytes, 25 MiB); received ones go up to maxDownload.
-const maxMedia = 25 << 20
-
-// maxLine: one request; a file to send comes as base64 (a third larger), everything else is far below this.
-const maxLine = maxMedia/3*4 + 1<<20
+// maxLine: one request; a part of a file to send comes as base64 (a third larger), everything else is far below this.
+const maxLine = downloadPart/3*4 + 2<<20
 
 type request struct {
 	ID      string   `json:"id"`
@@ -97,7 +94,9 @@ type request struct {
 	DNS     []string `json:"dns,omitempty"`
 	Known   string   `json:"known,omitempty"`
 	Ref     string   `json:"ref,omitempty"`
-	Offset  int64    `json:"offset,omitempty"` // "download": the part of a large file from here
+	Offset  int64    `json:"offset,omitempty"` // "download", "upload": the part of a large file from here
+	Upload  string   `json:"upload,omitempty"` // "upload", "sendMedia": the file to send, sent in parts before
+	Size    int64    `json:"size,omitempty"`   // "upload": the whole file's size
 	Name    string   `json:"name,omitempty"`
 	Mime    string   `json:"mime,omitempty"`
 	Data    string   `json:"data,omitempty"`
@@ -235,6 +234,8 @@ func (h *helper) handle(req request) {
 		h.avatar(req)
 	case "download":
 		h.download(req)
+	case "upload":
+		h.upload(req)
 	case "sendMedia":
 		h.sendMedia(req)
 	case "react":
@@ -635,7 +636,16 @@ func mediaOf(m *waE2E.Message) map[string]any {
 	if err != nil || len(ref) > maxRef {
 		return nil
 	}
-	return map[string]any{"name": name, "mime": mime, "size": size, "ref": base64.RawURLEncoding.EncodeToString(ref)}
+	out := map[string]any{"name": name, "mime": mime, "size": size, "ref": base64.RawURLEncoding.EncodeToString(ref)}
+	if poster := m.GetVideoMessage().GetJPEGThumbnail(); isPoster(poster) {
+		out["posterData"] = base64.StdEncoding.EncodeToString(poster) // the film's first picture, shown before it is fetched
+	}
+	return out
+}
+
+// isPoster: a small JPEG a film's tile can show (WhatsApp's are a few kilobytes; AstraChat keeps at most 64 KiB).
+func isPoster(b []byte) bool {
+	return len(b) > 3 && len(b) <= 64<<10 && b[0] == 0xFF && b[1] == 0xD8
 }
 
 // maxRef: a ref is a few hundred bytes; AstraChat refuses ids much longer.
@@ -761,9 +771,9 @@ func (h *helper) sendMedia(req request) {
 	if !ok {
 		return
 	}
-	data, err := base64.StdEncoding.DecodeString(req.Data)
+	data := mediaData(req.Data, req.Upload)
 	name := strings.TrimSpace(req.Name)
-	if err != nil || len(data) == 0 || len(data) > maxMedia || len(req.Text) > 65536 ||
+	if data == nil || len(req.Text) > 65536 ||
 		name == "" || len(name) > 255 || !validMime(req.Mime) {
 		h.fail(req.ID, "BAD_REQUEST")
 		return
@@ -781,7 +791,7 @@ func (h *helper) sendMedia(req request) {
 	if strings.TrimSpace(req.Text) != "" {
 		caption = proto.String(req.Text)
 	}
-	ctx, cancel := context.WithTimeout(h.ctx, 4*time.Minute)
+	ctx, cancel := context.WithTimeout(h.ctx, 8*time.Minute) // up to maxMedia on a slow network
 	defer cancel()
 
 	var msg *waE2E.Message
@@ -1536,4 +1546,14 @@ func (h *helper) whoAmI() map[string]any {
 		return nil
 	}
 	return map[string]any{"phone": h.client.Store.ID.User, "name": h.client.Store.PushName}
+}
+
+// upload: one part of a file to send (see parts.go).
+func (h *helper) upload(req request) {
+	part, err := base64.StdEncoding.DecodeString(req.Data)
+	if err != nil || !sending.add(req.Upload, req.Size, req.Offset, part) {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	h.reply(req.ID, nil)
 }
