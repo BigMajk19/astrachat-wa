@@ -13,7 +13,9 @@
 //	{"id":"4","cmd":"markRead","chat":"<jid>","sender":"<jid>","ids":["..."]}  {"id":"5","cmd":"logout"}
 //	{"id":"6","cmd":"avatar","chat":"<jid>","known":"<photo id or empty>"}
 //	  -> {"state":"unchanged"} | {"state":"none"} | {"state":"photo","id":"...","data":"<base64 JPEG preview>"}
-//	{"id":"7","cmd":"download","ref":"<media ref of a message>"}  -> {"data":"<base64>"}   (at most 25 MiB)
+//	{"id":"7","cmd":"download","ref":"<media ref of a message>"}  -> {"data":"<base64>"}   (at most 100 MiB)
+//	  A large file comes in parts of 4 MiB: "offset" asks for the next one, the answers carry the whole "size". With
+//	  "stream":true a part is answered while the rest is still being fetched; the last byte waits until all is checked.
 //	{"id":"8","cmd":"sendMedia","chat":"<jid>","name":"a.jpg","mime":"image/jpeg","data":"<base64>","text":"caption"}
 //	  -> {"messageId":"..."}   (JPEG and PNG go as photos, an MP4 film as a video, optionally with "poster":"<base64
 //	  JPEG of its first picture>", anything else as a file)
@@ -21,6 +23,7 @@
 //	answer to that message (shown with the quote).
 //	{"id":"9","cmd":"react","chat":"<jid>","message":"<message id>","fromMe":false,"emoji":"👍"}   ("" takes it away)
 //	{"id":"10","cmd":"rejectCall","message":"<call id>"}   (declines a call that rings now)
+//	{"id":"12","cmd":"typing","chat":"<jid>","typing":true}   (the owner writes in the chat, or stopped)
 //	{"id":"11","cmd":"dns","dns":["..."],"reconnect":true}   (Android: the phone's network changed, see dns.go)
 //
 // Answers:   {"id":"1","ok":true,...} or {"id":"1","ok":false,"error":"CODE"}
@@ -34,6 +37,7 @@
 //	{"event":"receipt","chat":"<jid>","isGroup":false,"ids":["..."],"state":"delivered"}   ("read" too; the owner's messages)
 //	(the owner's history messages carry "state":"delivered"/"read" when they got that far)
 //	  ("emoji":"" when taken away)
+//	{"event":"typing","chat":"<jid>","alt":"<jid or empty>","typing":true}   (someone writes in the chat, or stopped)
 //	{"event":"call","callId":"...","chat":"<jid>","alt":"<jid or empty>","name":"...","video":false,"state":"ringing"}
 //	  (someone calls the owner; "ended" or "missed" follows with the same callId; 1:1 calls only)
 //	A message answering another carries "replyTo":"<its message id>".
@@ -95,6 +99,7 @@ type request struct {
 	Known   string   `json:"known,omitempty"`
 	Ref     string   `json:"ref,omitempty"`
 	Offset  int64    `json:"offset,omitempty"` // "download", "upload": the part of a large file from here
+	Stream  bool     `json:"stream,omitempty"` // "download": answer the part as soon as it is here (see stream.go)
 	Upload  string   `json:"upload,omitempty"` // "upload", "sendMedia": the file to send, sent in parts before
 	Size    int64    `json:"size,omitempty"`   // "upload": the whole file's size
 	Name    string   `json:"name,omitempty"`
@@ -120,6 +125,8 @@ type request struct {
 	Poster string `json:"poster,omitempty"`
 	// "presence": the owner is in AstraChat now (WhatsApp shows the owner online and tells others' presence)
 	Active bool `json:"active,omitempty"`
+	// "typing": the owner writes now (false: stopped)
+	Typing bool `json:"typing,omitempty"`
 }
 
 // maxWatched: the most people one "watch" asks WhatsApp about (the first ones of the owner's list).
@@ -248,6 +255,8 @@ func (h *helper) handle(req request) {
 		h.presence(req)
 	case "watch":
 		h.watch(req)
+	case "typing":
+		h.typing(req)
 	case "dns":
 		h.network(req)
 	default:
@@ -741,6 +750,19 @@ func (h *helper) download(req request) {
 	}
 	ctx, cancel := context.WithTimeout(h.ctx, 8*time.Minute)
 	defer cancel()
+	if req.Stream {
+		client := h.client
+		answer, code := streaming.answer(ctx, req.Ref, int64(size), req.Offset, func(ctx context.Context, g *growing) string {
+			if len(file.GetFileEncSHA256()) != 32 {
+				return "DOWNLOAD_FAILED" // not encrypted: the ordinary way
+			}
+			return watchSealed(g, file.GetMediaKey(), file.GetFileSHA256(), whatsmeow.GetMediaType(file), func(f whatsmeow.File) error {
+				return client.DownloadToFile(ctx, file, f)
+			})
+		})
+		h.answer(req.ID, answer, code)
+		return
+	}
 	data, err := h.client.Download(ctx, file)
 	switch {
 	case errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404), errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410):
@@ -764,6 +786,14 @@ func (h *helper) replyPart(req request, data []byte) {
 		return
 	}
 	h.reply(req.ID, answer)
+}
+
+func (h *helper) answer(id string, answer map[string]any, code string) {
+	if code != "" {
+		h.fail(id, code)
+		return
+	}
+	h.reply(id, answer)
 }
 
 func (h *helper) sendMedia(req request) {
@@ -1024,6 +1054,8 @@ func (h *helper) onEvent(evt any) {
 		h.onCallOver(e.CallID)
 	case *events.Presence:
 		h.onPresence(e)
+	case *events.ChatPresence:
+		h.onTyping(e)
 	}
 }
 
@@ -1078,6 +1110,45 @@ func (h *helper) onPresence(e *events.Presence) {
 		alt = a.String()
 	}
 	h.event("presence", map[string]any{"chat": from.String(), "alt": alt, "online": !e.Unavailable})
+}
+
+// typing: shows the owner's "typing…" in the chat, or takes it away.
+func (h *helper) typing(req request) {
+	chat, ok := h.chatJID(req.ID, req.Chat)
+	if !ok {
+		return
+	}
+	state := types.ChatPresencePaused
+	if req.Typing {
+		state = types.ChatPresenceComposing
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
+	defer cancel()
+	if err := h.client.SendChatPresence(ctx, chat, state, types.ChatPresenceMediaText); err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	h.reply(req.ID, nil)
+}
+
+// onTyping: someone writes in a chat, or stopped. Recording a voice message is not writing, and the owner writing on
+// another device is no news.
+func (h *helper) onTyping(e *events.ChatPresence) {
+	chat := e.Chat.ToNonAD()
+	if e.IsFromMe || chat.User == "" || !isInboxChat(chat) {
+		return
+	}
+	alt := ""
+	if chat.Server != types.GroupServer {
+		if a := h.altJID(chat); a.User != "" && isInboxChat(a) {
+			alt = a.String()
+		}
+	}
+	h.event("typing", map[string]any{"chat": chat.String(), "alt": alt, "typing": isWriting(e)})
+}
+
+func isWriting(e *events.ChatPresence) bool {
+	return e.State == types.ChatPresenceComposing && e.Media == types.ChatPresenceMediaText
 }
 
 // ---- Calls ----
